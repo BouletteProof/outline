@@ -1,5 +1,6 @@
 import type { Next } from "koa";
 import capitalize from "lodash/capitalize";
+import isUUID from "validator/lib/isUUID";
 import type { UserRole } from "@shared/types";
 import { UserRoleHelper } from "@shared/utils/UserRoleHelper";
 import tracer, {
@@ -241,11 +242,44 @@ async function validateAuthentication(
 
     scope = apiKey.scope ?? ["*"];
     await apiKey.updateActiveAt();
+
+    // BOULETTEPROOF FORK — ACT AS A TEAM MEMBER (BPOS, 2026-10-13). An admin's API key, sent in the Authorization
+    // header, may name a member of the same team in the X-Act-As header (email or id): the request then proceeds as
+    // that member, so Outline records them as the author and applies its own permissions, suspension and role checks
+    // to them. BPOS decides who may ask first (its own roles); Outline then decides as it would for the member.
+    const actAs = ctx.request.get("x-act-as")?.trim();
+    if (actAs) {
+      if (transport !== "header" || !user.isAdmin) {
+        throw AuthorizationError(
+          "X-Act-As requires an admin API key in the Authorization header"
+        );
+      }
+      const member = await User.findOne({
+        where: isUUID(actAs)
+          ? { id: actAs, teamId: user.teamId }
+          : { email: actAs.toLowerCase(), teamId: user.teamId },
+        include: [
+          {
+            model: Team,
+            as: "team",
+            required: true,
+          },
+        ],
+      });
+      if (!member) {
+        throw AuthorizationError("X-Act-As names no member of this team");
+      }
+      user = member;
+    }
   } else {
     type = AuthenticationType.APP;
     const result = await getUserForJWT(token);
     user = result.user;
     service = result.service;
+  }
+
+  if (ctx.request.get("x-act-as") && type !== AuthenticationType.API) {
+    throw AuthorizationError("X-Act-As is accepted only with an API key");
   }
 
   if (user.isSuspended) {
